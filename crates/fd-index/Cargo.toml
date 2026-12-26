@@ -11,5 +11,6 @@ publish.workspace = true
 fd-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+crc32fast = "1"
 rayon = { workspace = true }
 notify = { workspace = true }

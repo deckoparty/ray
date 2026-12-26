@@ -346,6 +346,11 @@ fn node_of(r: &Rec) -> Option<Node> {
 /// MFT 를 통째로 읽어 새 표를 만든다. 확장 레코드에 넘친 이름 · 크기는 끝에 기본 레코드에 붙인다.
 pub fn read_all(v: &NtfsVol) -> io::Result<Volume> {
     let mut vol = Volume::new(&v.root, Method::Ntfs);
+    // 읽기가 끝난 뒤 자리를 잡으면 그동안 바뀐 앞쪽 레코드를 놓친다.
+    if let Some(j) = query_journal(v)? {
+        vol.journal_id = j.id;
+        vol.next_usn = j.next;
+    }
     // 기본 레코드에 이름이 없던 것(이름이 확장 레코드에만 있다) · 확장 레코드
     let mut nameless: HashMap<u64, Rec> = HashMap::new();
     let mut extra: Vec<Rec> = Vec::new();
@@ -457,18 +462,22 @@ pub enum Follow {
 }
 
 /// `vol.next_usn` 부터 저널을 읽어 표를 맞춘다.
-pub fn follow(v: &mut NtfsVol, vol: &mut Volume) -> io::Result<Follow> {
-    let Some(j) = query_journal(v)? else { return Ok(Follow::Lost) };
-    if j.id != vol.journal_id || vol.next_usn < j.lowest_valid {
+pub fn follow(v: &mut NtfsVol, vol: &mut Volume, scope: &fd_index::scope::Scope) -> io::Result<Follow> {
+    let Some(j) = query_journal(v)? else {
+        // 저널이 꺼진 볼륨을 매초 전부 다시 읽지 않는다. 켜지면 ID 차이로 재구축한다.
+        return Ok(if vol.journal_id == 0 { Follow::Changed(Vec::new()) } else { Follow::Lost });
+    };
+    if j.id != vol.journal_id || vol.next_usn < j.lowest_valid.max(j.first) || vol.next_usn > j.next {
         return Ok(Follow::Lost);
     }
+    let mut cursor = vol.next_usn;
     let mut changed: HashSet<u64> = HashSet::new();
     let mut deleted: HashSet<u64> = HashSet::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
         // READ_USN_JOURNAL_DATA_V0: StartUsn · ReasonMask · ReturnOnlyOnClose · Timeout · BytesToWaitFor · UsnJournalID
         let mut input = Vec::with_capacity(40);
-        input.extend_from_slice(&vol.next_usn.to_le_bytes());
+        input.extend_from_slice(&cursor.to_le_bytes());
         input.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         input.extend_from_slice(&0u32.to_le_bytes());
         input.extend_from_slice(&0u64.to_le_bytes());
@@ -479,16 +488,12 @@ pub fn follow(v: &mut NtfsVol, vol: &mut Volume) -> io::Result<Follow> {
             Err(e) if e.raw_os_error() == Some(ERROR_JOURNAL_ENTRY_DELETED) => return Ok(Follow::Lost),
             Err(e) => return Err(e),
         };
-        if n < 8 {
-            break;
-        }
+        if n < 8 { return Ok(Follow::Lost); }
         let next = le64(&buf, 0) as i64;
         let mut at = 8usize;
         while at + 0x3C <= n {
             let len = le32(&buf, at) as usize;
-            if len == 0 || at + len > n {
-                break;
-            }
+            if len < 0x3C || at + len > n { return Ok(Follow::Lost); }
             let major = le16(&buf, at + 4);
             if major == 2 {
                 let frn = le64(&buf, at + 8) & 0x0000_FFFF_FFFF_FFFF;
@@ -505,39 +510,52 @@ pub fn follow(v: &mut NtfsVol, vol: &mut Volume) -> io::Result<Follow> {
         }
         // 레코드 없이 다음 USN(8 바이트)만 왔으면 다 읽었다.
         let had = n > 8;
-        vol.next_usn = next;
-        if !had {
+        if at != n || (had && next <= cursor) { return Ok(Follow::Lost); }
+        cursor = next;
+        if !had || cursor >= j.next {
             break;
         }
     }
+    // I/O 오류 때 다음 호출에서 같은 범위를 다시 읽도록, 먼저 다 읽고 표와 커서를 함께 바꾼다.
+    let mut updates = Vec::with_capacity(changed.len() + deleted.len());
+    for frn in deleted { updates.push((frn, None)); }
+    for frn in changed {
+        if frn >= v.record_count() { v.load_runs()?; }
+        let node = v.read_record(frn)?.map(|rec| parse_record(&rec, frn)).and_then(|r| node_of(&r));
+        updates.push((frn, node));
+    }
     let mut paths = Vec::new();
-    for frn in deleted {
-        if let Some(n) = vol.get(frn).cloned() {
-            if let Some(p) = vol.path_of(&n) {
-                paths.push(p);
+    let mut moved_dirs = HashSet::new();
+    for (frn, next) in &updates {
+        if let Some(old) = vol.get(*frn)
+            && next.as_ref().is_none_or(|n| n.name != old.name || n.parent != old.parent || n.is_dir != old.is_dir)
+        {
+            if let Some(p) = vol.path_of(old) {
+                if old.is_dir {
+                    if next.is_some() { moved_dirs.insert(*frn); }
+                    // 빌드 캐시 등의 폴더가 지워질 때마다 모든 본문을 다시 대조하지 않는다.
+                    if !scope.no_content(&fd_index::norm(&p)) { paths.push(String::new()); }
+                } else {
+                    paths.push(p);
+                }
             }
+        }
+    }
+    let mut upserted = Vec::new();
+    for (frn, node) in updates {
+        if let Some(n) = node {
+            vol.upsert(n);
+            upserted.push(frn);
+        } else {
             vol.remove(frn);
         }
     }
-    // 먼저 다 넣고 나서 경로를 만든다 — 같은 때 새로 생긴 폴더 안의 파일도 경로가 나오게.
-    let mut upserted = Vec::new();
-    for frn in changed {
-        if frn >= v.record_count() {
-            v.load_runs()?; // MFT 가 자랐다
-        }
-        let node = v.read_record(frn)?.map(|rec| parse_record(&rec, frn)).and_then(|r| node_of(&r));
-        match node {
-            Some(n) => {
-                vol.upsert(n);
-                upserted.push(frn);
-            }
-            None => {
-                vol.remove(frn);
-            }
-        }
-    }
+    vol.next_usn = cursor;
     for frn in upserted {
         if let Some(p) = vol.get(frn).and_then(|n| vol.path_of(n)) {
+            if moved_dirs.contains(&frn) && !scope.no_content(&fd_index::norm(&p)) {
+                paths.push(String::new());
+            }
             paths.push(p);
         }
     }
@@ -545,18 +563,6 @@ pub fn follow(v: &mut NtfsVol, vol: &mut Volume) -> io::Result<Follow> {
         vol.updated = fd_index::now_ms();
     }
     Ok(Follow::Changed(paths))
-}
-
-/// 새 표를 만든 직후 저널 자리를 맞춘다 — 이 뒤로 바뀐 것만 따라간다.
-pub fn stamp(v: &NtfsVol, vol: &mut Volume) -> io::Result<bool> {
-    match query_journal(v)? {
-        Some(j) => {
-            vol.journal_id = j.id;
-            vol.next_usn = j.next;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
 }
 
 #[cfg(test)]

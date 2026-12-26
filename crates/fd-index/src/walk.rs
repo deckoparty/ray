@@ -103,6 +103,7 @@ pub fn refresh(v: &mut Volume, paths: &[PathBuf]) -> Vec<PathBuf> {
 
 /// 제외 여부는 한 번만 본다. 이름 표에 없는 삭제 알림도 본문 색인에는 전달한다.
 pub(crate) fn refresh_batch(v: &mut Volume, paths: &[PathBuf], mut notify: impl FnMut(&Path, bool)) {
+    let first_new = v.next_key;
     let mut gone_dirs = Vec::new();
     for p in paths {
         if !skipped(v, p) {
@@ -110,7 +111,21 @@ pub(crate) fn refresh_batch(v: &mut Volume, paths: &[PathBuf], mut notify: impl 
         }
     }
     // 없어진 폴더는 모아서 한 번에 — 그 아래를 찾느라 표를 통째로 훑는다
-    v.remove_trees(&gone_dirs, true);
+    // 폴더 하나만 알려 온 이동/삭제도 본문 색인에서 하위 문서를 놓치지 않는다.
+    if first_new == v.next_key && gone_dirs.is_empty() { return; }
+    let direct: std::collections::HashSet<_> = paths.iter().map(|p| crate::norm(&p.to_string_lossy())).collect();
+    let mut document = |table: &Volume, n: &Node| {
+        if !n.is_dir && fd_core::text::searchable(n.ext())
+            && let Some(path) = table.path_of(n)
+            && !direct.contains(&crate::norm(&path))
+        {
+            notify(Path::new(&path), false);
+        }
+    };
+    v.remove_trees_with(&gone_dirs, true, &mut document);
+    for key in first_new..v.next_key {
+        if let Some(n) = v.get(key) { document(v, n); }
+    }
 }
 
 /// 경로 하나. 상위 폴더가 아직 표에 없으면 상위부터 맞춘다. 없어진 폴더는 `gone_dirs` 에 모으고 여기서 빼지 않는다
@@ -153,7 +168,6 @@ fn refresh_one(v: &mut Volume, path: &Path, gone_dirs: &mut Vec<u64>) -> bool {
         Some(old) if was_dir && !e.is_dir => {
             // 같은 경로의 새 파일에 다른 열쇠를 줘야 옛 하위 항목만 일괄 삭제된다.
             gone_dirs.push(old);
-            v.remove(old);
             v.fresh_key()
         }
         Some(key) => key,
@@ -201,6 +215,22 @@ mod tests {
         assert_eq!(v.len(), 1);
         assert!(!v.get(v.find_path(&d.join("a").to_string_lossy()).unwrap()).unwrap().is_dir);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn moved_folder_reports_nested_documents_for_both_paths() {
+        let d = std::env::temp_dir().join(format!("fd-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("before/sub")).unwrap();
+        std::fs::write(d.join("before/sub/a.txt"), "text").unwrap();
+        let mut v = build(&d.to_string_lossy(), &Progress::default());
+        std::fs::rename(d.join("before"), d.join("after")).unwrap();
+        let mut paths = Vec::new();
+        refresh_batch(&mut v, &[d.join("before"), d.join("after")], |p, _| paths.push(crate::norm(&p.to_string_lossy())));
+        for folder in ["before", "after"] {
+            assert!(paths.contains(&crate::norm(&d.join(folder).join("sub/a.txt").to_string_lossy())));
+        }
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

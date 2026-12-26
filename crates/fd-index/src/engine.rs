@@ -47,7 +47,7 @@ impl ChangeLog {
 
     pub fn since(&self, since: u64) -> Changes {
         let first = self.items.front().map_or(self.seq + 1, |x| x.0);
-        let reset = since + 1 < first && since < self.seq;
+        let reset = since > self.seq || since.saturating_add(1) < first;
         Changes { seq: self.seq, paths: self.items.iter().filter(|x| x.0 > since).map(|x| x.1.clone()).collect(), reset }
     }
 }
@@ -97,7 +97,10 @@ impl Engine {
         // 1. 스냅숏 — 있으면 바로 찾게
         let mut all_loaded = true;
         for r in &roots {
-            let loaded = crate::snapshot::load(&crate::snapshot::file_for(&self.inner.dir, r));
+            let loaded = crate::snapshot::load(&crate::snapshot::file_for(&self.inner.dir, r))
+                .and_then(|v| if v.method == crate::table::Method::Walk && crate::norm(&v.root) == crate::norm(r) {
+                    Ok(v)
+                } else { Err(std::io::Error::other("색인 드라이브 불일치")) });
             all_loaded &= loaded.is_ok();
             if let Ok(v) = loaded {
                 self.set_status(r, |s| {
@@ -152,21 +155,47 @@ impl Engine {
 
     fn rebuild_one(&self, root: &str) {
         self.set_status(root, |s| s.state = if s.files > 0 { "ready".into() } else { "building".into() });
+        let since = self.inner.changes.lock().unwrap().seq;
         let v = crate::walk::build(root, &self.inner.progress);
         if self.inner.progress.cancel.load(Ordering::Relaxed) {
             return;
         }
-        let _ = crate::snapshot::save(&v, &crate::snapshot::file_for(&self.inner.dir, root));
-        self.set_status(root, |s| {
+        if crate::snapshot::save(&v, &crate::snapshot::file_for(&self.inner.dir, root)).is_err() {
+            *self.inner.dirty.lock().unwrap() = true;
+        }
+        self.publish(v, since);
+    }
+
+    fn publish(&self, mut v: Volume, since: u64) {
+        let mut vols = self.inner.vols.write().unwrap();
+        let mut log = self.inner.changes.lock().unwrap();
+        let changes = log.since(since);
+        let root = v.root.clone();
+        // 감시도 같은 순서로 잠근다. 훑기 시작부터 교체 직전까지의 알림을 새 표에도 반영한다.
+        if changes.reset || changes.paths.iter().any(String::is_empty) {
+            v = crate::walk::build(&root, &self.inner.progress);
+            *self.inner.dirty.lock().unwrap() = true;
+        } else {
+            let key = crate::norm(&root);
+            let paths: Vec<_> = changes.paths.into_iter()
+                .filter(|p| crate::is_under(&crate::norm(p), &key)).map(PathBuf::from).collect();
+            if !crate::walk::refresh(&mut v, &paths).is_empty() {
+                v.updated = crate::now_ms();
+                *self.inner.dirty.lock().unwrap() = true;
+            }
+        }
+        if self.inner.progress.cancel.load(Ordering::Relaxed) { return; }
+        self.set_status(&root, |s| {
             s.files = v.len() as u64;
             s.updated = v.updated;
             s.state = "ready".into();
             s.note.clear();
         });
-        self.put(v);
-        // 처음부터 다시 맞췄다 — 본문 색인도 다시 맞추게
-        let mut c = self.inner.changes.lock().unwrap();
-        c.push(String::new());
+        match vols.iter_mut().find(|x| crate::norm(&x.root) == crate::norm(&root)) {
+            Some(old) => *old = v,
+            None => vols.push(v),
+        }
+        log.push(String::new());
     }
 
     fn put(&self, v: Volume) {
@@ -205,6 +234,10 @@ impl Engine {
                     });
                     if dirty {
                         v.updated = crate::now_ms();
+                        self.set_status(&v.root, |s| {
+                            s.files = v.len() as u64;
+                            s.updated = v.updated;
+                        });
                         *self.inner.dirty.lock().unwrap() = true;
                     }
                 }
@@ -218,6 +251,10 @@ impl Engine {
                 if let Some(v) = vols.iter_mut().find(|v| crate::norm(&v.root) == s) {
                     crate::walk::rescan(v, &root);
                     v.updated = crate::now_ms();
+                    self.set_status(&v.root, |s| {
+                        s.files = v.len() as u64;
+                        s.updated = v.updated;
+                    });
                     *self.inner.dirty.lock().unwrap() = true;
                 }
                 self.inner.changes.lock().unwrap().push(String::new());
@@ -234,7 +271,9 @@ impl Engine {
         drop(d);
         let vols = self.inner.vols.read().unwrap();
         for v in vols.iter() {
-            let _ = crate::snapshot::save(v, &crate::snapshot::file_for(&self.inner.dir, &v.root));
+            if crate::snapshot::save(v, &crate::snapshot::file_for(&self.inner.dir, &v.root)).is_err() {
+                *self.inner.dirty.lock().unwrap() = true;
+            }
         }
     }
 
@@ -272,6 +311,12 @@ impl Engine {
         let vols = self.inner.vols.read().unwrap();
         let refs: Vec<&Volume> = vols.iter().collect();
         crate::query::covers(&refs, path)
+    }
+
+    pub fn documents(&self, root: &str, offset: usize) -> Option<crate::proto::DocumentPage> {
+        let vols = self.inner.vols.read().unwrap();
+        let v = vols.iter().find(|v| crate::norm(&v.root) == crate::norm(root))?;
+        Some(crate::query::documents(v, offset, &self.inner.scope.read().unwrap()))
     }
 
     pub fn status(&self) -> IndexStatus {
@@ -319,6 +364,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn changes_during_build_survive_publication() {
+        let d = std::env::temp_dir().join(format!("fd-publish-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let root = d.to_string_lossy().into_owned();
+        let e = Engine::new(std::slice::from_ref(&root), d.clone(), &[]);
+        let vol = crate::walk::build(&root, &Progress::default());
+        let file = d.join("late.txt");
+        std::fs::write(&file, "late").unwrap();
+        e.on_change(Change::Paths(vec![file.clone()]));
+        e.publish(vol, 0);
+        assert!(e.inner.vols.read().unwrap()[0].find_path(&file.to_string_lossy()).is_some());
+        assert!(e.changes(0).paths.contains(&String::new()));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn only_index_changes_schedule_snapshots() {
         let d = std::env::temp_dir().join(format!("fd-dirty-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -347,6 +408,7 @@ mod tests {
         let all = c.since(0);
         assert_eq!((all.seq, all.paths.len(), all.reset), (2, 2, false));
         assert_eq!(c.since(1).paths, ["b"]);
+        assert!(c.since(u64::MAX).reset);
         for i in 0..CHANGE_CAP + 5 {
             c.push(format!("{i}"));
         }

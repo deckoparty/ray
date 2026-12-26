@@ -25,6 +25,7 @@ pub fn search(vols: &[&Volume], spec: &QuerySpec, roots: Option<&[Root]>, all: b
     let mut out = QueryOut::default();
     // (때, 볼륨 차례, 칸)
     let mut cands: Vec<(i64, usize, &Node)> = Vec::new();
+    let required = spec.terms.iter().fold(0, |mask, term| mask | crate::table::name_mask(term));
     let mut oldest = i64::MAX;
     let mut used = vec![false; roots.map_or(0, |r| r.len())];
     for (vi, v) in vols.iter().enumerate() {
@@ -43,10 +44,15 @@ pub fn search(vols: &[&Volume], spec: &QuerySpec, roots: Option<&[Root]>, all: b
             continue;
         }
         oldest = oldest.min(v.updated);
+        let masks = (required != 0 && v.len() > 4096).then(|| v.name_masks());
         let mut part: Vec<(i64, usize, &Node)> = v
             .slots()
             .par_iter()
-            .filter_map(|s| s.as_ref())
+            .enumerate()
+            .filter_map(|(i, s)| {
+                if masks.is_some_and(|m| m[i] & required != required) { return None; }
+                s.as_ref()
+            })
             .filter(|n| n.key != v.root_key && meta_hit(n, spec, all))
             .filter(|n| match &keys {
                 None => true,
@@ -59,24 +65,40 @@ pub fn search(vols: &[&Volume], spec: &QuerySpec, roots: Option<&[Root]>, all: b
     if let Some(rs) = roots {
         out.unresolved = rs.iter().zip(&used).filter(|(_, u)| !**u).map(|(r, _)| r.clone()).collect();
     }
-    cands.par_sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    // k개가 충분하면 나머지 후보는 정렬하지 않는다. 동점도 판마다 같은 순서로 자른다.
+    let rank = |a: &(i64, usize, &Node), b: &(i64, usize, &Node)| {
+        b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.key.cmp(&b.2.key))
+    };
     // 뺄 자리(node_modules · 다른 계정)가 얼마나 섞였는지 모르니 묶음으로 나눠 만든다 — 한 묶음은 넉넉히 limit 만큼
-    let chunk = limit.clamp(256, 8192);
+    let chunk = limit.saturating_add(1).clamp(256, 8192);
     let mut items: Vec<Entry> = Vec::with_capacity(limit.min(cands.len()) + 1);
-    for part in cands.chunks(chunk) {
-        let mut built: Vec<Entry> = part
-            .par_iter()
-            .filter_map(|&(_, vi, n)| {
-                let path = vols[vi].path_of(n)?;
-                if scope.hidden(&norm(&path)) {
-                    return None;
-                }
-                Some(entry_of(n, path))
-            })
-            .collect();
-        items.append(&mut built);
-        if items.len() > limit {
-            break;
+    let mut rest = cands.as_mut_slice();
+    let mut batch = chunk;
+    'batches: while !rest.is_empty() {
+        // 제외 폴더가 많아도 남은 배열을 작은 묶음마다 다시 분할하지 않는다.
+        let take = batch.min(rest.len());
+        if take < rest.len() {
+            rest.select_nth_unstable_by(take, rank);
+        }
+        let (part, tail) = rest.split_at_mut(take);
+        rest = tail;
+        batch = batch.saturating_mul(2);
+        part.par_sort_unstable_by(rank);
+        for part in part.chunks(chunk) {
+            let mut built: Vec<Entry> = part
+                .par_iter()
+                .filter_map(|&(_, vi, n)| {
+                    let path = vols[vi].path_of(n)?;
+                    if scope.hidden(&norm(&path)) {
+                        return None;
+                    }
+                    Some(entry_of(n, path))
+                })
+                .collect();
+            items.append(&mut built);
+            if items.len() > limit {
+                break 'batches;
+            }
         }
     }
     if items.len() > limit {
@@ -94,7 +116,29 @@ fn meta_hit(n: &Node, spec: &QuerySpec, all: bool) -> bool {
         return false;
     }
     let lower = n.lower();
-    spec.terms_in(lower) && !spec.excluded_by(lower) && spec.meta_ok(n.is_dir, n.ext(), n.size, n.modified, n.created)
+    let ext = if spec.exts.is_empty() && spec.kinds.is_empty() { "" } else { n.ext() };
+    spec.meta_ok(n.is_dir, ext, n.size, n.modified, n.created) && spec.terms_in(lower) && !spec.excluded_by(lower)
+}
+
+/// 한 번에 최대 65536칸/4096문서. 슬롯이 비거나 제외된 경우에도 커서를 전진시킨다.
+pub fn documents(v: &Volume, offset: usize, scope: &Scope) -> crate::proto::DocumentPage {
+    let mut page = crate::proto::DocumentPage::default();
+    let slots = v.slots();
+    let mut end = offset;
+    for slot in slots.get(offset..).unwrap_or_default().iter().take(65_536) {
+        end += 1;
+        let Some(n) = slot else { continue };
+        if n.is_dir || n.attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0 || !fd_core::text::worth(n.ext(), n.size) {
+            continue;
+        }
+        let Some(path) = v.path_of(n) else { continue };
+        if !scope.no_content(&norm(&path)) {
+            page.items.push(entry_of(n, path));
+            if page.items.len() == 4096 { break; }
+        }
+    }
+    page.next = (end < slots.len()).then_some(end);
+    page
 }
 
 pub fn entry_of(n: &Node, path: String) -> Entry {
@@ -136,6 +180,33 @@ mod tests {
 
     fn names(o: &QueryOut) -> Vec<&str> {
         o.items.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn documents_resume_past_old_limit_and_top_k_skips_hidden_paths() {
+        let mut v = Volume::new("C:", Method::Ntfs);
+        v.upsert(Node::new(6, 5, "node_modules", 0, 0, 0, 0, true));
+        for k in 10..201_010 {
+            v.upsert(Node::new(k, if k >= 200_011 { 6 } else { 5 }, "doc.txt", 10, k as i64, 0, 0, false));
+        }
+        let scope = Scope::default();
+        let mut offset = 0;
+        let mut count = 0;
+        loop {
+            let page = documents(&v, offset, &scope);
+            assert!(page.items.len() <= 4096);
+            for e in page.items {
+                assert_eq!(e.modified, 10 + count);
+                count += 1;
+            }
+            let Some(next) = page.next else { break };
+            assert!(next > offset);
+            offset = next;
+        }
+        assert_eq!(count, 200_001);
+        let out = search(&[&v], &QuerySpec::terms_only("doc"), None, false, 3, &scope);
+        assert!(out.truncated);
+        assert_eq!(out.items.iter().map(|e| e.modified).collect::<Vec<_>>(), [200010, 200009, 200008]);
     }
 
     #[test]

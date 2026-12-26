@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 pub const PIPE: &str = r"\\.\pipe\filedesk-index";
 pub const SERVICE_NAME: &str = "filedesk-index";
 /// 규약 판. 칸을 빼거나 뜻을 바꾸면 올린다.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// 틀 하나의 상한 — 고장 난 길이로 메모리를 다 쓰지 않게.
 const MAX_FRAME: usize = 256 * 1024 * 1024;
 
@@ -24,6 +24,8 @@ pub enum Request {
     Hello { version: u32 },
     /// `roots` 가 없으면 모든 볼륨.
     Query { spec: QuerySpec, roots: Option<Vec<Root>>, all: bool, limit: usize },
+    /// 문서 색인용. 이름 검색과 달리 순위 정렬 없이 표의 다음 칸부터 이어 읽는다.
+    Documents { root: String, offset: usize },
     Status,
     Rebuild,
     /// 결과에서 뺄 폴더를 통째로 바꾼다.
@@ -37,10 +39,18 @@ pub enum Request {
 pub enum Response {
     Hello { version: u32, server: String },
     Query(QueryOut),
+    Documents(DocumentPage),
     Status(IndexStatus),
     Changes(Changes),
     Ok,
     Error { message: String },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DocumentPage {
+    pub items: Vec<Entry>,
+    pub next: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -121,6 +131,16 @@ pub fn encode(v: &impl Serialize) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_cursor_survives_pipe_framing() {
+        let req = Request::Documents { root: "D:".into(), offset: 204_800 };
+        let back: Request = read_frame(&mut encode(&req).unwrap().as_slice()).unwrap();
+        assert!(matches!(back, Request::Documents { offset: 204_800, .. }));
+        let page = Response::Documents(DocumentPage { next: Some(270_336), items: Vec::new() });
+        let back: Response = read_frame(&mut encode(&page).unwrap().as_slice()).unwrap();
+        assert!(matches!(back, Response::Documents(DocumentPage { next: Some(270_336), .. })));
+    }
 
     #[test]
     fn frames_round_trip() {

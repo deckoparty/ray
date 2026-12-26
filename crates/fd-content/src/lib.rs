@@ -145,12 +145,12 @@ impl ContentIndex {
         for l in lines {
             // 오른쪽부터 나눈다 — 열쇠(경로)에 탭이 있어도 숫자 둘은 끝에 있다
             let mut it = l.rsplitn(3, '\t');
-            let (Some(size), Some(modified), Some(key)) = (it.next(), it.next(), it.next()) else { continue };
-            if let (Ok(modified), Ok(size)) = (modified.parse(), size.parse()) {
-                m.insert(key.to_string(), (modified, size));
-            }
+            let size = it.next()?.parse().ok()?;
+            let modified = it.next()?.parse().ok()?;
+            let key = it.next()?;
+            if key.is_empty() || m.insert(key.to_string(), (modified, size)).is_some() { return None; }
         }
-        Some(m)
+        (m.len() as u64 == self.reader.searcher().num_docs()).then_some(m)
     }
 
     /// 장부가 없거나 믿을 수 없을 때 — 담긴 문서를 한 번 차례로 읽어 만든다 (처음 한 번 · 꺼지며 어긋난 뒤).
@@ -227,6 +227,7 @@ impl ContentIndex {
         let Some(w) = &self.writer else { return Ok(()) };
         let mut w = w.lock().map_err(err)?;
         let stamp = w.commit().map_err(err)?;
+        self.reader.reload().map_err(err)?;
         if let Some(l) = &self.ledger {
             let l = l.lock().map_err(err)?;
             self.save_ledger(&l, stamp).map_err(err)?;
@@ -243,6 +244,10 @@ impl ContentIndex {
     }
 
     /// 담긴 문서의 (고친 때, 크기). 없으면 None. 쓰는 쪽은 장부에서, 읽기만 하는 쪽은 저장된 문서에서.
+    pub(crate) fn indexed_paths(&self) -> Vec<String> {
+        self.ledger.as_ref().map(|l| l.lock().unwrap().keys().cloned().collect()).unwrap_or_default()
+    }
+
     pub fn lookup(&self, path: &str) -> Option<(i64, u64)> {
         if let Some(l) = &self.ledger {
             return l.lock().ok()?.get(&Self::key(path)).copied();
@@ -270,6 +275,11 @@ impl ContentIndex {
 
     /// 찾는 말(소문자)이 본문에 다 든 문서. 색인으로 좁힐 수 없는 말뿐이면(모두 한 글자) None — 부르는 쪽이 그 자리에서 읽는다.
     pub fn search(&self, terms: &[String], limit: usize) -> Option<Vec<Hit>> {
+        self.search_where(terms, limit, |_| true).map(|(hits, _)| hits)
+    }
+
+    /// 제외 폴더와 검색 범위는 결과 수를 세거나 본문 조각을 만들기 전에 검사한다.
+    pub fn search_where(&self, terms: &[String], limit: usize, accept: impl Fn(&str) -> bool) -> Option<(Vec<Hit>, bool)> {
         let mut parts: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         for t in terms {
             for run in tokenizer::query_runs(t) {
@@ -286,21 +296,26 @@ impl ContentIndex {
         }
         let q = BooleanQuery::new(parts);
         let searcher = self.reader.searcher();
-        let top = searcher.search(&q, &TopDocs::with_limit(limit.saturating_mul(2).max(10))).ok()?;
+        let budget = limit.saturating_mul(2).max(10);
+        let top = searcher.search(&q, &TopDocs::with_limit(budget.saturating_add(1))).ok()?;
+        let mut more = top.len() > budget;
         let mut out = Vec::new();
-        for (_, addr) in top {
+        for (_, addr) in top.into_iter().take(budget) {
             let Ok(d) = searcher.doc::<TantivyDocument>(addr) else { continue };
+            let Some(path) = d.get_first(self.f.path).and_then(|v| v.as_str()) else { continue };
+            if !accept(path) { continue; }
             let body = d.get_first(self.f.body).and_then(|v| v.as_str()).unwrap_or("");
             let Some(snippet) = fd_core::text::snippet(body, terms) else { continue };
-            let path = d.get_first(self.f.path).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let path = path.to_string();
             let modified = d.get_first(self.f.modified).and_then(|v| v.as_i64()).unwrap_or(0);
             let size = d.get_first(self.f.size).and_then(|v| v.as_u64()).unwrap_or(0);
-            out.push(Hit { path, modified, size, snippet });
-            if out.len() >= limit {
+            if out.len() == limit {
+                more = true;
                 break;
             }
+            out.push(Hit { path, modified, size, snippet });
         }
-        Some(out)
+        Some((out, more))
     }
 
     /// 다 지운다 (다시 만들기).
@@ -309,6 +324,7 @@ impl ContentIndex {
         let mut w = w.lock().map_err(err)?;
         w.delete_all_documents().map_err(err)?;
         let stamp = w.commit().map_err(err)?;
+        self.reader.reload().map_err(err)?;
         if let Some(l) = &self.ledger {
             let mut l = l.lock().map_err(err)?;
             l.clear();
@@ -326,6 +342,29 @@ impl ContentIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_ledger_is_rebuilt_and_scope_is_checked_before_limit() {
+        let d = std::env::temp_dir().join(format!("fd-ledger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        {
+            let ix = ContentIndex::open(&d, true).unwrap();
+            ix.upsert(r"C:\private\a.txt", 1, 1, "report").unwrap();
+            ix.upsert(r"C:\public\b.txt", 2, 2, "report").unwrap();
+            ix.commit().unwrap();
+            let (hits, more) = ix.search_where(&["report".into()], 1, |p| p.contains("public")).unwrap();
+            assert!(!more);
+            assert!(ix.search_where(&["report".into()], 1, |_| true).unwrap().1);
+            assert_eq!(hits[0].path, r"C:\public\b.txt");
+            let ledger = std::fs::read_to_string(d.join(LEDGER)).unwrap();
+            std::fs::write(d.join(LEDGER), ledger.lines().next().unwrap()).unwrap();
+            assert!(ix.load_ledger().is_none());
+        }
+        let ix = ContentIndex::open(&d, true).unwrap();
+        assert_eq!(ix.indexed_paths().len(), 2);
+        drop(ix);
+        let _ = std::fs::remove_dir_all(d);
+    }
 
     #[test]
     fn finds_substrings_like_live_search() {

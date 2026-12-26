@@ -141,11 +141,14 @@ impl State {
     }
 
     /// MFT 를 통째로 읽어 새 표를 만든다.
-    fn full_read(&self, nv: &NtfsVol) -> std::io::Result<Volume> {
+    fn full_read(&self, nv: &mut NtfsVol) -> std::io::Result<Volume> {
         self.set_status(&nv.root, |s| s.state = "building".into());
         let t = Instant::now();
         let mut v = ntfs::read_all(nv)?;
-        let usn = ntfs::stamp(nv, &mut v)?;
+        let usn = v.journal_id != 0;
+        if usn && matches!(ntfs::follow(nv, &mut v, &self.scope.read().unwrap())?, Follow::Lost) {
+            return Err(std::io::Error::other("MFT를 읽는 동안 USN 기록이 바뀌었습니다"));
+        }
         log(&format!("{} MFT {}개 {}ms", nv.root, v.len(), t.elapsed().as_millis()));
         self.set_status(&nv.root, |s| {
             s.files = v.len() as u64;
@@ -163,7 +166,7 @@ impl State {
             match NtfsVol::open(&root) {
                 Ok(mut nv) => {
                     let file = snapshot::file_for(&Self::snap_dir(), &root);
-                    let from_snap = snapshot::load(&file).ok().filter(|v| v.method == Method::Ntfs).and_then(|mut v| match ntfs::follow(&mut nv, &mut v) {
+                    let from_snap = snapshot::load(&file).ok().filter(|v| v.method == Method::Ntfs && v.journal_id != 0 && norm(&v.root) == norm(&root)).and_then(|mut v| match ntfs::follow(&mut nv, &mut v, &self.scope.read().unwrap()) {
                         Ok(Follow::Changed(_)) => Some(v),
                         _ => None,
                     });
@@ -177,7 +180,7 @@ impl State {
                             });
                             Some(v)
                         }
-                        None => match self.full_read(&nv) {
+                        None => match self.full_read(&mut nv) {
                             Ok(v) => Some(v),
                             Err(e) => {
                                 log(&format!("{root} MFT 를 읽지 못했다: {e}"));
@@ -191,7 +194,11 @@ impl State {
                             self.ntfs.lock().unwrap().push(nv);
                             self.dirty.store(true, Ordering::Relaxed);
                         }
-                        None => walk_roots.push(root),
+                        None => {
+                            // 폴더 훑기로 넘긴 드라이브가 NTFS 'building'에도 남으면 본문 대조가 끝나지 않는다.
+                            self.status.lock().unwrap().retain(|s| norm(&s.root) != norm(&root));
+                            walk_roots.push(root);
+                        }
                     }
                 }
                 Err(_) => walk_roots.push(root),
@@ -229,14 +236,20 @@ impl State {
                 Ok(Follow::Lost)
             } else {
                 let mut vols = self.vols.write().unwrap();
-                ntfs::follow(nv, &mut vols[i])
+                let before = vols[i].next_usn;
+                let result = ntfs::follow(nv, &mut vols[i], &self.scope.read().unwrap());
+                if before != vols[i].next_usn { self.dirty.store(true, Ordering::Relaxed); }
+                result
             };
             match result {
                 Ok(Follow::Changed(paths)) => {
                     if !paths.is_empty() {
-                        let mut c = self.changes.lock().unwrap();
-                        for p in paths {
-                            c.push(p);
+                        {
+                            let scope = self.scope.read().unwrap();
+                            let mut c = self.changes.lock().unwrap();
+                            for p in paths {
+                                if p.is_empty() || !scope.no_content(&norm(&p)) { c.push(p); }
+                            }
                         }
                         self.dirty.store(true, Ordering::Relaxed);
                         let (files, updated) = {
@@ -294,6 +307,7 @@ impl State {
         let dir = Self::snap_dir();
         for v in self.vols.read().unwrap().iter() {
             if let Err(e) = snapshot::save(v, &snapshot::file_for(&dir, &v.root)) {
+                self.dirty.store(true, Ordering::Relaxed);
                 log(&format!("{} 스냅숏을 쓰지 못했다: {e}", v.root));
             }
         }
@@ -342,7 +356,17 @@ impl State {
     pub fn answer(&self, req: Request) -> Response {
         match req {
             Request::Hello { .. } => Response::Hello { version: VERSION, server: env!("CARGO_PKG_VERSION").into() },
-            // 앱이 본문 색인 일감을 확장자마다 20만 개까지 받아 간다
+            Request::Documents { root, offset } => {
+                let page = {
+                    let vols = self.vols.read().unwrap();
+                    vols.iter().find(|v| norm(&v.root) == norm(&root))
+                        .map(|v| fd_index::query::documents(v, offset, &self.scope.read().unwrap()))
+                };
+                match page.or_else(|| self.walk.lock().unwrap().as_ref()?.documents(&root, offset)) {
+                    Some(page) => Response::Documents(page),
+                    None => Response::Error { message: "색인 준비 중".into() },
+                }
+            }
             Request::Query { spec, roots, all, limit } => Response::Query(self.query(&spec, roots, all, limit.min(200_000))),
             Request::Status => Response::Status(self.status()),
             Request::Rebuild => {

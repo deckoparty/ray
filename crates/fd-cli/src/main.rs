@@ -426,18 +426,37 @@ fn query(text: &str, dirs: Vec<PathBuf>, recursive: bool, content: bool, live: b
         && let Some(dir) = fd_content::default_dir()
         && dir.is_dir()
         && let Ok(ix) = fd_content::ContentIndex::open(&dir, false)
-        && let Some(hits) = ix.search(&spec.terms, limit)
     {
-        sources.push("content");
+        let exclude: Vec<String> = dir.parent()
+            .and_then(|p| std::fs::read(p.join("index-exclude.json")).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        let scope = fd_index::scope::Scope::for_current_user(&exclude);
+        let hits = ix.search_where(&spec.terms, limit, |path| {
+            let key = fd_index::norm(path);
+            !scope.no_content(&key) && (roots.is_empty() || roots.iter().any(|r| {
+                let root = fd_index::norm(&r.path);
+                if r.recursive { fd_index::is_under(&key, &root) }
+                else { Path::new(path).parent().is_some_and(|p| fd_index::norm(&p.to_string_lossy()) == root) }
+            }))
+        });
+        if hits.is_some() { sources.push("content"); }
+        let (hits, more) = hits.unwrap_or_default();
+        truncated |= more;
         for h in hits {
-            let inside = roots.is_empty() || roots.iter().any(|r| fd_index::is_under(&fd_index::norm(&h.path), &fd_index::norm(&r.path)));
-            if !inside || items.iter().any(|f| fd_index::norm(&f.entry.path) == fd_index::norm(&h.path)) {
+            if items.iter().any(|f| fd_index::norm(&f.entry.path) == fd_index::norm(&h.path)) {
                 continue;
             }
             if let Some(e) = fd_core::list::entry_at(Path::new(&h.path))
+                && !e.is_dir && (e.modified, e.size) == (h.modified, h.size)
+                && (all || e.attrs & (fd_core::list::ATTR_HIDDEN | fd_core::list::ATTR_SYSTEM) == 0)
+                && !spec.excluded_by(&e.name.to_lowercase())
                 && spec.meta_ok(e.is_dir, &e.ext, e.size, e.modified, e.created)
             {
-                items.push(fd_core::search::Found { entry: e, memo: None, snippet: Some(h.snippet) });
+                let k = fd_core::memo::key(&e.path);
+                let memo = memos.get(&k).cloned();
+                if spec.notes_ok(memo.as_deref(), colors.get(&k).map(String::as_str)) {
+                    items.push(fd_core::search::Found { entry: e, memo, snippet: Some(h.snippet) });
+                }
             }
         }
     }

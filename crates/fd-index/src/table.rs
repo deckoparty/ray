@@ -63,6 +63,14 @@ impl Node {
     }
 }
 
+/// 3바이트 조각의 존재 비트. 충돌은 후보만 늘리고, 실제 일치는 항상 원문에서 확인한다.
+pub(crate) fn name_mask(lower: &str) -> u64 {
+    lower.as_bytes().windows(3).fold(0, |mask, b| {
+        let gram = u32::from_le_bytes([b[0], b[1], b[2], 0]);
+        mask | (1u64 << (gram.wrapping_mul(0x9e37_79b1) >> 26))
+    })
+}
+
 /// 사슬을 따라 올라갈 깊이 상한 — 고장 난 표에서 끝없이 돌지 않게.
 const MAX_DEPTH: usize = 512;
 
@@ -80,7 +88,9 @@ pub struct Volume {
     pub updated: i64,
     /// 훑기 볼륨이 다음에 줄 열쇠.
     pub next_key: u64,
+    pub(crate) checkpoint: crate::snapshot::Checkpoint,
     slots: Vec<Option<Node>>,
+    masks: std::sync::OnceLock<Vec<u64>>,
     free: Vec<u32>,
     by_key: HashMap<u64, u32>,
     /// (상위 열쇠, 소문자 이름) → 열쇠. 훑기 볼륨만 — 폴더 감시는 경로로 알려 와서 경로에서 열쇠를 찾아야 한다.
@@ -102,7 +112,9 @@ impl Volume {
             next_usn: 0,
             updated: 0,
             next_key: 1,
+            checkpoint: Default::default(),
             slots: Vec::new(),
+            masks: Default::default(),
             free: Vec::new(),
             by_key: HashMap::new(),
             by_name: if method == Method::Walk { Some(HashMap::new()) } else { None },
@@ -122,6 +134,11 @@ impl Volume {
         &self.slots
     }
 
+    pub(crate) fn name_masks(&self) -> &[u64] {
+        self.masks.get_or_init(|| self.slots.par_iter()
+            .map(|slot| slot.as_ref().map_or(0, |n| name_mask(n.lower()))).collect())
+    }
+
     pub fn get(&self, key: u64) -> Option<&Node> {
         self.by_key.get(&key).and_then(|&i| self.slots[i as usize].as_ref())
     }
@@ -129,14 +146,19 @@ impl Volume {
     /// 넣거나 바꾼다 (같은 열쇠가 있으면 바꾼다).
     pub fn upsert(&mut self, node: Node) {
         use std::collections::hash_map::Entry;
+        self.checkpoint.changed(node.key);
         match self.by_key.entry(node.key) {
             Entry::Occupied(slot) => {
                 let cell = &mut self.slots[*slot.get() as usize];
                 if let (Some(names), Some(old)) = (&mut self.by_name, cell.as_ref())
                     && (old.parent != node.parent || old.lower() != node.lower())
                 {
-                    names.remove(&(old.parent, Box::from(old.lower())));
+                    let key = (old.parent, Box::from(old.lower()));
+                    if names.get(&key) == Some(&old.key) { names.remove(&key); }
                     names.insert((node.parent, Box::from(node.lower())), node.key);
+                }
+                if let Some(masks) = self.masks.get_mut() {
+                    masks[*slot.get() as usize] = name_mask(node.lower());
                 }
                 *cell = Some(node);
             }
@@ -148,6 +170,10 @@ impl Volume {
                     self.slots.push(None);
                     (self.slots.len() - 1) as u32
                 });
+                if let Some(masks) = self.masks.get_mut() {
+                    let mask = name_mask(node.lower());
+                    if i as usize == masks.len() { masks.push(mask); } else { masks[i as usize] = mask; }
+                }
                 self.slots[i as usize] = Some(node);
                 slot.insert(i);
             }
@@ -157,10 +183,13 @@ impl Volume {
     /// 항목 하나를 뺀다 (그 아래는 그대로 — NTFS 는 지운 하위 항목마다 따로 알려 온다).
     pub fn remove(&mut self, key: u64) -> Option<Node> {
         let i = self.by_key.remove(&key)?;
+        self.checkpoint.changed(key);
         let node = self.slots[i as usize].take()?;
+        if let Some(masks) = self.masks.get_mut() { masks[i as usize] = 0; }
         self.free.push(i);
         if let Some(names) = &mut self.by_name {
-            names.remove(&(node.parent, Box::from(node.lower())));
+            let name = (node.parent, Box::from(node.lower()));
+            if names.get(&name) == Some(&key) { names.remove(&name); }
         }
         Some(node)
     }
@@ -169,6 +198,10 @@ impl Volume {
     /// 2026.11.12 : 폴더 하나에 한 번씩 훑던 것을 모아서 한 번, 나눠서 본다. 100만 칸을 한 번 훑는 데 300ms 넘게 들고
     /// 그동안 쓰기 자물쇠를 잡고 있어, 폴더마다 훑으면 많이 지울 때 찾기가 몇 분씩 멈췄다.
     pub fn remove_trees(&mut self, dirs: &[u64], with_roots: bool) -> usize {
+        self.remove_trees_with(dirs, with_roots, |_, _| {})
+    }
+
+    pub(crate) fn remove_trees_with(&mut self, dirs: &[u64], with_roots: bool, mut before: impl FnMut(&Self, &Node)) -> usize {
         if dirs.is_empty() {
             return 0;
         }
@@ -181,6 +214,9 @@ impl Volume {
             .map(|n| n.key)
             .collect();
         let n = doomed.len();
+        for &key in &doomed {
+            if let Some(node) = self.get(key) { before(self, node); }
+        }
         for k in doomed {
             self.remove(k);
         }
@@ -327,6 +363,23 @@ mod tests {
         // 빈 칸을 다시 쓴다
         v.upsert(Node::new(9, 1, "새.txt", 1, 1, 1, 0, false));
         assert_eq!(v.slots().len(), 4);
+    }
+
+    #[test]
+    fn name_filter_tracks_changes_and_reused_slots() {
+        let mut v = walk_vol();
+        for term in ["보고", "고.p", "pdf"] {
+            let bits = name_mask(term);
+            assert_eq!(v.name_masks()[1] & bits, bits);
+        }
+        v.upsert(Node::new(2, 1, "Roadmap.TXT", 1, 1, 1, 0, false));
+        assert_eq!(v.name_masks()[1], name_mask("roadmap.txt"));
+        v.remove(2);
+        assert_eq!(v.name_masks()[1], 0);
+        v.upsert(Node::new(9, 1, "새이름", 1, 1, 1, 0, false));
+        v.upsert(Node::new(10, 1, "새항목", 1, 1, 1, 0, false));
+        assert_eq!(v.name_masks()[1], name_mask("새이름"));
+        assert_eq!(v.name_masks()[4], name_mask("새항목"));
     }
 
     #[test]

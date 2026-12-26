@@ -21,9 +21,10 @@ pub fn watch(roots: &[PathBuf], on: impl Fn(Change) + Send + 'static) -> notify:
     let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
         Ok(ev) => {
             if ev.need_rescan() {
-                let root = ev.paths.first().and_then(|p| rs.iter().find(|r| p.starts_with(r)).cloned()).or_else(|| rs.first().cloned());
-                if let Some(r) = root {
-                    on(Change::Rescan(r));
+                if let Some(root) = ev.paths.first().and_then(|p| rs.iter().find(|r| p.starts_with(r))) {
+                    on(Change::Rescan(root.clone()));
+                } else {
+                    for root in &rs { on(Change::Rescan(root.clone())); }
                 }
                 return;
             }

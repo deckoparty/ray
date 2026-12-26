@@ -1377,6 +1377,7 @@ dependencies = [
 name = "fd-index"
 version = "0.2.1"
 dependencies = [
+ "crc32fast",
  "fd-core",
  "notify",
  "rayon",

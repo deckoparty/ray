@@ -12,6 +12,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use fd_content::{ContentIndex, ContentStatus, Worker};
@@ -34,6 +35,8 @@ pub struct IndexHub {
     /// 서비스가 없을 때만.
     local: Mutex<Option<Engine>>,
     content: Mutex<Option<Worker>>,
+    rescan: AtomicBool,
+    scanning: AtomicBool,
     /// 본문 색인을 열지 못한 까닭. 아직 여는 중이면 None.
     /// 2026.11.18 : 여는 중과 실패를 가르지 않아, 켜자마자 설정을 열면 「열 수 없음」으로 보였고 실패해도 까닭이 없었다.
     content_error: Mutex<Option<String>>,
@@ -92,8 +95,10 @@ impl IndexHub {
             match (fd_content::default_dir(), base_dir()) {
                 (Some(dir), Some(base)) => match ContentIndex::open(&dir, true) {
                     Ok(ix) => {
-                        let w = Worker::start(Arc::new(ix), base.join("content-work"), fd_index::scope::Scope::for_current_user(&exclude), fd_shell::system::background_thread);
-                        *hub.content.lock().unwrap() = Some(w);
+                        let mut worker = hub.content.lock().unwrap();
+                        let scope = fd_index::scope::Scope::for_current_user(&hub.exclude.lock().unwrap());
+                        hub.scanning.store(true, Ordering::Release);
+                        *worker = Some(Worker::start(Arc::new(ix), base.join("content-work"), scope, fd_shell::system::background_thread));
                     }
                     Err(e) => {
                         let e = e.to_string();
@@ -137,16 +142,77 @@ impl IndexHub {
     }
 
     /// 본문 색인에 넣을 문서를 이름 색인에서 모두 받아 넘긴다.
-    fn enumerate(&self) {
-        let Some(w) = self.worker() else { return };
-        for ext in fd_core::text::EXTS {
-            let spec = QuerySpec { exts: vec![ext.to_string()], ..Default::default() };
-            if let Some((out, _)) = self.index_query(&spec, None, false, 200_000) {
-                for e in out.items {
+    // v1 서비스의 결과가 잘렸다면 잘린 목록으로 장부를 지우지 않고 디스크에서 이어 확인한다.
+    fn legacy_documents(&self, w: &Worker, remaining: &mut HashSet<String>, root: &str) -> bool {
+        let scope = fd_index::scope::Scope::for_current_user(&self.exclude.lock().unwrap());
+        let mut dirs = vec![PathBuf::from(root)];
+        let mut complete = true;
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(dir) else { complete = false; continue };
+            for item in entries.flatten() {
+                let Some(e) = fd_core::list::entry_of(&item) else { continue };
+                let key = norm(&e.path);
+                if scope.no_content(&key) { continue; }
+                if e.is_dir {
+                    if e.attrs & fd_core::list::ATTR_REPARSE == 0 { dirs.push(item.path()); }
+                } else if e.attrs & (fd_core::list::ATTR_HIDDEN | fd_core::list::ATTR_SYSTEM) == 0 && fd_core::text::worth(&e.ext, e.size) {
+                    remaining.remove(&key);
                     w.offer(&e.path, &e.ext, e.size, e.modified);
                 }
             }
         }
+        complete
+    }
+
+    fn enumerate(&self, w: &Worker, service: bool) -> bool {
+        let status = self.index_status();
+        if status.service != service || status.volumes.is_empty() { return false; }
+        let mut remaining = w.inventory();
+        let mut completed = Vec::new();
+        let mut retry = false;
+        'volumes: for vol in status.volumes {
+            if vol.state == "error" { continue; }
+            if vol.state != "ready" { retry = true; continue; }
+            let root = vol.root;
+            if service && status.service_version < 2 {
+                let spec = QuerySpec { exts: fd_core::text::EXTS.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+                let roots = Some(vec![Root { path: root.clone(), recursive: true }]);
+                let Some((out, true)) = self.index_query(&spec, roots, false, 200_000) else { return false };
+                if out.truncated || !out.unresolved.is_empty() {
+                    if self.legacy_documents(w, &mut remaining, &root) { completed.push(norm(&root)); }
+                    continue;
+                }
+                for e in out.items {
+                    remaining.remove(&norm(&e.path));
+                    w.offer(&e.path, &e.ext, e.size, e.modified);
+                }
+            } else {
+                let mut offset = 0;
+                loop {
+                    let page = if service {
+                        match fd_index::client::call(&Request::Documents { root: root.clone(), offset }) {
+                            Ok(Response::Documents(page)) => Some(page),
+                            _ => None,
+                        }
+                    } else {
+                        self.local().and_then(|e| e.documents(&root, offset))
+                    };
+                    let Some(page) = page else { retry = true; continue 'volumes };
+                    for e in page.items {
+                        remaining.remove(&norm(&e.path));
+                        w.offer(&e.path, &e.ext, e.size, e.modified);
+                    }
+                    let Some(next) = page.next else { break };
+                    if next <= offset { return false; }
+                    offset = next;
+                }
+            }
+            completed.push(norm(&root));
+        }
+        for path in remaining {
+            if completed.iter().any(|r| is_under(&path, r)) { w.forget(&path); }
+        }
+        !retry
     }
 
     /// 이름 색인이 다 서면 문서를 넘기고, 그 뒤로는 5초마다 바뀐 파일을 따라간다.
@@ -163,27 +229,35 @@ impl IndexHub {
             }
             std::thread::sleep(Duration::from_secs(5));
         }
-        self.enumerate();
-        let (mut seq, mut from_service) = self.changes(0).map(|(c, s)| (c.seq, s)).unwrap_or((0, false));
+        let mut cursor = None;
         loop {
+            let Some(w) = self.worker() else { return };
+            let since = cursor.map_or(0, |(seq, _)| seq);
+            if let Some((ch, service)) = self.changes(since) {
+                let refresh = self.rescan.swap(false, Ordering::AcqRel)
+                    || cursor.is_none_or(|(_, old)| old != service)
+                    || ch.reset || ch.paths.iter().any(String::is_empty);
+                // 열거를 시작하기 전에 읽은 번호까지만 소비한다. 그 사이의 변경은 다음 차례에 적용한다.
+                cursor = Some((ch.seq, service));
+                if refresh {
+                    self.scanning.store(true, Ordering::Release);
+                    if self.enumerate(&w, service) {
+                        self.scanning.store(false, Ordering::Release);
+                    } else {
+                        self.rescan.store(true, Ordering::Release);
+                    }
+                } else {
+                    let scope = fd_index::scope::Scope::for_current_user(&self.exclude.lock().unwrap());
+                    for p in ch.paths.into_iter().collect::<HashSet<_>>() {
+                        if Path::new(&p).extension().is_some_and(|ext| fd_core::text::searchable(&ext.to_string_lossy().to_lowercase()))
+                            && !scope.no_content(&norm(&p))
+                        {
+                            w.offer_path(&p);
+                        }
+                    }
+                }
+            }
             std::thread::sleep(Duration::from_secs(5));
-            let Some(w) = self.worker() else { continue };
-            let Some((ch, svc)) = self.changes(seq) else { continue };
-            if svc != from_service {
-                // 서비스로 갈아탔다(또는 그 반대) — 번호가 다른 기록이다
-                from_service = svc;
-                seq = ch.seq;
-                self.enumerate();
-                continue;
-            }
-            seq = ch.seq;
-            if ch.reset || ch.paths.iter().any(|p| p.is_empty()) {
-                self.enumerate();
-                continue;
-            }
-            for p in ch.paths {
-                w.offer_path(&p);
-            }
         }
     }
 }
@@ -267,9 +341,11 @@ pub fn run_query(hub: &IndexHub, a: QueryArgs, generation: Option<u64>) -> Query
     }
     let store = fd_core::memo::default_file().and_then(|f| fd_core::memo::MemoStore::load(&f).ok());
     let (memos, colors) = fd_core::search::load_notes();
+    let scope = fd_index::scope::Scope::for_current_user(&hub.exclude.lock().unwrap());
     let mut seen: HashSet<String> = HashSet::new();
     let push = |r: &mut QueryResult, seen: &mut HashSet<String>, f: Found| {
-        if seen.insert(norm(&f.entry.path)) {
+        let key = norm(&f.entry.path);
+        if (!a.scope.all || !scope.hidden(&key)) && seen.insert(key) {
             r.items.push(f);
         }
     };
@@ -359,19 +435,25 @@ pub fn run_query(hub: &IndexHub, a: QueryArgs, generation: Option<u64>) -> Query
         && let Some(w) = hub.worker()
     {
         r.content_status = Some(w.status());
-        match w.index().search(&spec.terms, limit + 1) {
-            Some(hits) => {
+        r.partial |= hub.scanning.load(Ordering::Acquire) || hub.rescan.load(Ordering::Acquire);
+        match w.index().search_where(&spec.terms, limit, |path| {
+            let key = norm(path);
+            !scope.no_content(&key) && in_roots(path, &a.scope) && !seen.contains(&key)
+        }) {
+            Some((hits, more)) => {
                 // 후보 상한 뒤에 범위·확장자 조건에 맞는 문서가 더 있을 수 있다.
-                r.partial |= hits.len() > limit;
+                r.partial |= more;
                 r.sources.push("content".into());
                 for h in hits {
-                    if !in_roots(&h.path, &a.scope) || seen.contains(&norm(&h.path)) {
-                        continue;
-                    }
                     let Some(e) = fd_core::list::entry_at(Path::new(&h.path)) else {
                         w.forget(&h.path);
                         continue;
                     };
+                    if (e.modified, e.size) != (h.modified, h.size) || e.is_dir {
+                        w.offer_path(&h.path);
+                        r.partial = true;
+                        continue;
+                    }
                     let (memo, color) = notes_of(&e.path);
                     if !a.show_hidden && e.attrs & (fd_core::list::ATTR_HIDDEN | fd_core::list::ATTR_SYSTEM) != 0 {
                         continue;
@@ -383,7 +465,7 @@ pub fn run_query(hub: &IndexHub, a: QueryArgs, generation: Option<u64>) -> Query
             }
             None => r.partial = true,
         }
-        if r.content_status.as_ref().is_some_and(|s| s.queued > 0) {
+        if w.pending_commit() || r.content_status.as_ref().is_some_and(|s| s.queued > 0) {
             r.partial = true;
         }
     } else if a.content && !spec.terms.is_empty() && !r.cancelled {
@@ -477,8 +559,7 @@ pub async fn index_rebuild(app: AppHandle) -> CmdResult<HubStatus> {
         if let Some(w) = hub.worker() {
             w.clear();
         }
-        let app2 = app.clone();
-        let _ = std::thread::Builder::new().name("fd-content-again".into()).spawn(move || app2.state::<IndexHub>().enumerate());
+        hub.rescan.store(true, Ordering::Release);
         hub_status(&app)
     })
     .await
@@ -504,6 +585,7 @@ pub async fn index_exclude(app: AppHandle, paths: Vec<String>) -> CmdResult<HubS
         }
         if let Some(w) = hub.worker() {
             w.set_scope(fd_index::scope::Scope::for_current_user(&paths));
+            hub.rescan.store(true, Ordering::Release);
         }
         Ok(hub_status(&app))
     })
